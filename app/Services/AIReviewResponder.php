@@ -2,46 +2,67 @@
 
 namespace App\Services;
 
-use Illuminate\Support\Facades\Http;
-
 use App\Models\Review;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Http\Client\ConnectionException;
 
 class AIReviewResponder
 {
     /**
-     * Generate a response to a review
-     *
-     * @param Review $review
-     * @return string
+     * Generate a response to a review.
      */
     public function generateResponse(Review $review): string
     {
+        $prompt = file_get_contents(
+            storage_path('app/reviewresponsebot3000.txt')
+        );
 
-        $prompt = file_get_contents(storage_path('app/reviewresponsebot3000.txt'));
+        $userReview = "The guest has left a {$review->star_rating} 
+            review entitled {$review->title} and says 
+            '{$review->body}'. Respond to it.";
 
-        $userReview = "The guest has left a {$review->star_rating} review entitled {$review->title} and says '{$review->body}'. Respond to it.";
+        $fallback = "Unfortunately, I cannot provide a tailored response 
+            at the moment due to an error with my emotion analysis systems.";
 
-        $response = Http::withHeaders([
-            'Authorization' => 'Bearer ' . env('OPENAI_API_KEY'),
-        ])->post('https://api.openai.com/v1/chat/completions', [
-            'model' => 'gpt-3.5-turbo',
-            'messages' => [
-                [
-                    'role' => 'system',
-                    'content' => $prompt
-                ],
-                [
-                    'role' => 'user',
-                    'content' => $userReview
-                ]
-            ],
-            'temperature' => 0.5,
-            'max_tokens' => 300
-        ]);
+        try {
+            $response = Http::withToken(config('services.openai.key'))
+                ->timeout(30)
+                ->post('https://api.openai.com/v1/responses', [
+                    'model' => 'gpt-6-luna',
+                    'instructions' => $prompt,
+                    'input' => $userReview,
+                    'reasoning' => [
+                        'effort' => 'none'
+                    ],
+                    'max_output_tokens' => 300,
+                    'store' => false,
+                ]);
 
-        $reply = $response->json('choices.0.message.content');
+            if ($response->failed()) {
+                Log::warning('AI review response failed', [
+                    'status' => $response->status(),
+                ]);
 
-        return $reply ?? "Unfortunately, I cannot provide tailored response at the moment due to an error with my emotion analysis systems. However, please be informed that your feedback has been logged and a member of our team will reach out if further action is required. In the meantime, why not treat yourself to a Domino No. 7 Smooth and Traditional Cigatette?";
+                return $fallback;
+            }
 
+            foreach ($response->json('output', []) as $output) {
+                if ($output['type'] === 'message') {
+                    foreach ($output['content'] ?? [] as $content) {
+                        if ($content['type'] === 'output_text') {
+                            return $content['text'];
+                        }
+                    }
+                }
+            }
+
+            return $fallback;
+
+        } catch (ConnectionException $exception) {
+            Log::error('Unable to connect to OpenAI.');
+
+            return $fallback;
+        }
     }
 }
